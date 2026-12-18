@@ -1,8 +1,8 @@
 {
-  "version": "1.1.0",
-  "versionCode": 2,
-  "releasedAt": "2026-11-18T11:30:00Z",
-  "notes": "Android tablet (Honor Pad 10) & phone support, GitHub APK builds, two-finger pinch-to-zoom, and automatic update checker.",
+  "version": "1.1.1",
+  "versionCode": 3,
+  "releasedAt": "2026-12-18T09:59:09Z",
+  "notes": "Fix 0 KB Android exports",
   "repo": "0mattsmith/cutline-studio",
   "apkAssetPrefix": "CutlineStudio-",
   "releasesUrl": "https://github.com/0mattsmith/cutline-studio/releases"

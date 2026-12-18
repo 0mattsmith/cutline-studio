@@ -26,7 +26,7 @@ for (const Proto of [Element.prototype, Document.prototype, DocumentFragment.pro
 const Layout = window.CutlineStudioLayout;
 const Borders = window.CutlineStudioBorders;
 
-const APP_VERSION = "1.1.0";
+const APP_VERSION = "1.1.1";
 const REPO_VERSION_URL = "https://0mattsmith.github.io/cutline-studio/version.json";
 
 // ─── Constants ────────────────────────────────────────────────────────────
@@ -2396,13 +2396,70 @@ function blobToBase64(blob) {
   });
 }
 
-async function writeOutput(target, blob) {
-  if (isAndroidApk && typeof window.CutlineAndroid?.saveExportedFile === "function") {
-    const base64 = await blobToBase64(blob);
-    const raw = window.CutlineAndroid.saveExportedFile(base64, target.fileName, target.mime || blob.type || "application/octet-stream");
-    const res = JSON.parse(raw);
-    if (!res?.ok) throw new Error(res?.error || "Could not save file on Android");
+// Base64 characters per bridge call. A single @JavascriptInterface argument
+// has to survive being copied across to the Java side, and a whole export is
+// megabytes of text; sending it in slices keeps every call small.
+const ANDROID_CHUNK_CHARS = 512 * 1024;
+// Bytes per slice, rounded down to a multiple of 3 so each slice encodes to
+// base64 with no padding in the middle of the stream.
+const ANDROID_CHUNK_BYTES = Math.floor(ANDROID_CHUNK_CHARS / 4) * 3;
+
+function androidResultOf(raw, fallbackMessage) {
+  let res;
+  try {
+    res = JSON.parse(raw);
+  } catch (e) {
+    throw new Error(`${fallbackMessage} (the app returned: ${String(raw).slice(0, 120)})`);
+  }
+  if (!res?.ok) throw new Error(res?.error || fallbackMessage);
+  return res;
+}
+
+/**
+ * Hand the finished file to the Android app.
+ *
+ * Preferred path: stream it in chunks and have the app report how many bytes
+ * it actually wrote, so a transfer that silently loses data becomes a visible
+ * error instead of a 0 KB file.
+ * Older builds only have saveExportedFile, so that stays as a fallback.
+ */
+async function writeOutputAndroid(target, blob) {
+  const A = window.CutlineAndroid;
+  const mime = target.mime || blob.type || "application/octet-stream";
+  const canStream = typeof A.beginExport === "function" &&
+    typeof A.appendExportChunk === "function" &&
+    typeof A.finishExport === "function";
+
+  if (canStream) {
+    androidResultOf(A.beginExport(), "Could not start saving on Android");
+    for (let off = 0; off < blob.size; off += ANDROID_CHUNK_BYTES) {
+      const slice = blob.slice(off, Math.min(off + ANDROID_CHUNK_BYTES, blob.size));
+      const part = await blobToBase64(slice);
+      if (!part) throw new Error(`Could not read the file at ${formatBytes(off)} — the export data went missing.`);
+      androidResultOf(A.appendExportChunk(part), "The file data did not reach the app");
+      setBusy(`Saving… ${formatBytes(Math.min(off + ANDROID_CHUNK_BYTES, blob.size))} of ${formatBytes(blob.size)}`);
+    }
+    const res = androidResultOf(A.finishExport(target.fileName, mime, String(blob.size)), "Could not save file on Android");
+    if (typeof res.written === "number" && res.written !== blob.size) {
+      throw new Error(`Only ${formatBytes(res.written)} of ${formatBytes(blob.size)} reached the file. Nothing was saved.`);
+    }
     return res;
+  }
+
+  const base64 = await blobToBase64(blob);
+  if (!base64) throw new Error("Could not read the finished file — it came back empty.");
+  return androidResultOf(
+    A.saveExportedFile(base64, target.fileName, mime),
+    "Could not save file on Android",
+  );
+}
+
+async function writeOutput(target, blob) {
+  if (!blob || blob.size === 0) {
+    throw new Error("The export came out empty, so nothing was saved. Try again with fewer photos.");
+  }
+  if (isAndroidApk && typeof window.CutlineAndroid?.saveExportedFile === "function") {
+    return writeOutputAndroid(target, blob);
   }
   if (target.handle) {
     const writable = await target.handle.createWritable();
@@ -2549,6 +2606,9 @@ async function exportDocument(kind) {
     const blob = kind === "pdf"
       ? await buildPdf(pages, images, footer)
       : await buildDocx(pages, images, footer);
+    if (!blob || blob.size === 0) {
+      throw new Error("The document was built but came out empty. Nothing was saved.");
+    }
     
     if (isWordAddin) {
       setBusy("Inserting into Word…");

@@ -34,6 +34,7 @@ import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.webkit.WebViewAssetLoader
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
 
@@ -272,10 +273,68 @@ class MainActivity : ComponentActivity() {
       updateManager.applyUpdate()
     }
 
+    /**
+     * Streaming export. The page sends the file in slices, so no single
+     * bridge call has to carry a multi-megabyte string, and finishExport
+     * reports the byte count back so the page can verify nothing was lost.
+     */
+    @JavascriptInterface
+    fun beginExport(): String {
+      exportBuffer = ByteArrayOutputStream()
+      return JSONObject().apply { put("ok", true) }.toString()
+    }
+
+    @JavascriptInterface
+    fun appendExportChunk(base64Chunk: String): String {
+      return try {
+        val buf = exportBuffer ?: throw IllegalStateException("No export is in progress")
+        if (base64Chunk.isEmpty()) throw IllegalStateException("A piece of the file arrived empty")
+        val bytes = Base64.decode(base64Chunk, Base64.DEFAULT)
+        if (bytes.isEmpty()) throw IllegalStateException("A piece of the file could not be decoded")
+        buf.write(bytes)
+        JSONObject().apply {
+          put("ok", true)
+          put("received", buf.size())
+        }.toString()
+      } catch (e: Exception) {
+        exportBuffer = null
+        JSONObject().apply {
+          put("ok", false)
+          put("error", e.message ?: "Failed to receive file data")
+        }.toString()
+      }
+    }
+
+    @JavascriptInterface
+    fun finishExport(fileName: String, mimeType: String, expectedBytes: String): String {
+      return try {
+        val buf = exportBuffer ?: throw IllegalStateException("No export is in progress")
+        val bytes = buf.toByteArray()
+        exportBuffer = null
+        if (bytes.isEmpty()) throw IllegalStateException("No file data reached the app")
+        val expected = expectedBytes.toLongOrNull() ?: -1L
+        if (expected >= 0L && bytes.size.toLong() != expected) {
+          throw IllegalStateException("Only ${bytes.size} of $expected bytes arrived")
+        }
+        writeDecodedExport(bytes, fileName, mimeType).apply { put("written", bytes.size) }.toString()
+      } catch (e: Exception) {
+        exportBuffer = null
+        JSONObject().apply {
+          put("ok", false)
+          put("error", e.message ?: "Failed to save file")
+        }.toString()
+      }
+    }
+
     @JavascriptInterface
     fun saveExportedFile(base64Data: String, fileName: String, mimeType: String): String {
       return try {
         val bytes = Base64.decode(base64Data, Base64.DEFAULT)
+        // Without this, an empty transfer writes a 0 KB file and still
+        // reports success.
+        if (bytes.isEmpty()) {
+          throw IllegalStateException("The file data did not reach the app (0 bytes received)")
+        }
         val safeName = fileName.replace(Regex("[\\\\/:*?\"<>|]"), "_").ifBlank { "CutlineStudio.pdf" }
         val mime = mimeType.ifBlank { "application/octet-stream" }
 
@@ -287,6 +346,7 @@ class MainActivity : ComponentActivity() {
         JSONObject().apply {
           put("ok", true)
           put("path", saved.second)
+          put("written", bytes.size)
         }.toString()
       } catch (e: Exception) {
         JSONObject().apply {
@@ -315,6 +375,22 @@ class MainActivity : ComponentActivity() {
         }
         startActivity(chooser)
       }
+    }
+  }
+
+  /** Buffer for a streaming export, filled by appendExportChunk. */
+  private var exportBuffer: ByteArrayOutputStream? = null
+
+  private fun writeDecodedExport(bytes: ByteArray, fileName: String, mimeType: String): JSONObject {
+    val safeName = fileName.replace(Regex("[\\\\/:*?\"<>|]"), "_").ifBlank { "CutlineStudio.pdf" }
+    val mime = mimeType.ifBlank { "application/octet-stream" }
+    val saved = writeToDeviceDownloads(bytes, safeName, mime)
+    lastExportUri = saved.first
+    lastExportMime = mime
+    lastExportName = safeName
+    return JSONObject().apply {
+      put("ok", true)
+      put("path", saved.second)
     }
   }
 

@@ -1,8 +1,8 @@
 {
-  "version": "1.1.2",
-  "versionCode": 4,
-  "releasedAt": "2026-12-18T09:59:45Z",
-  "notes": "Fix 0 KB Android exports",
+  "version": "1.1.3",
+  "versionCode": 5,
+  "releasedAt": "2026-12-18T11:18:03Z",
+  "notes": "Add page breaks and folder importing",
   "repo": "0mattsmith/cutline-studio",
   "apkAssetPrefix": "CutlineStudio-",
   "releasesUrl": "https://github.com/0mattsmith/cutline-studio/releases"

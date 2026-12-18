@@ -10,7 +10,7 @@
  * Bump CACHE_VERSION when shipping any asset change so old caches get pruned.
  */
 
-const CACHE_VERSION = "v1.1.2-c4";
+const CACHE_VERSION = "v1.1.3-c5";
 const CACHE_NAME = `cutline-studio-${CACHE_VERSION}`;
 
 const APP_SHELL = [

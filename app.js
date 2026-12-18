@@ -26,7 +26,7 @@ for (const Proto of [Element.prototype, Document.prototype, DocumentFragment.pro
 const Layout = window.CutlineStudioLayout;
 const Borders = window.CutlineStudioBorders;
 
-const APP_VERSION = "1.1.2";
+const APP_VERSION = "1.1.3";
 const REPO_VERSION_URL = "https://0mattsmith.github.io/cutline-studio/version.json";
 
 // ─── Constants ────────────────────────────────────────────────────────────
@@ -126,6 +126,9 @@ const state = {
   //     exportCache }         // { key, bytes, w, h } from the last export
   selectedId: null,
   selectedPage: 0,
+  // Image indices that must start a new page. A break sits immediately
+  // before the image at that index.
+  breaks: [],
   pageOrientation: {},        // page index → "portrait" | "landscape"
   lastFileName: "",           // name of the last export (pre-fills the next)
   activePanel: "photos",
@@ -176,6 +179,9 @@ const els = {
   photoCount:    $("photoCount"),
   photosEmpty:   $("photosEmpty"),
   btnAdd:        $("btnAdd"),
+  btnAddFolder:  $("btnAddFolder"),
+  btnBreak:      $("btnBreak"),
+  folderInput:   $("folderInput"),
   btnUp:         $("btnUp"),
   btnDown:       $("btnDown"),
   btnRemove:     $("btnRemove"),
@@ -562,6 +568,11 @@ function buildContextMenuItems(target) {
       label: "Reset crop",
       disabled: !state.settings.squareCrop,
       action: () => resetCrop(img),
+    });
+    items.push({
+      label: hasBreakBefore(idx) ? "Don't start a new page here" : "Start a new page here",
+      disabled: idx === 0,
+      action: () => toggleBreakBefore(idx),
     });
     items.push({ label: "Remove from grid", shortcut: "Del", danger: true, action: () => removeSelected() });
     items.push({ sep: true });
@@ -1202,6 +1213,21 @@ function attachEventListeners() {
 
   // Photos
   els.btnAdd.addEventListener("click", () => els.fileInput.click());
+  els.btnAddFolder.addEventListener("click", () => els.folderInput.click());
+  els.folderInput.addEventListener("change", async (e) => {
+    const picked = Array.from(e.target.files || []).filter(isSupportedImageFile);
+    e.target.value = "";
+    if (!picked.length) {
+      setStatus("No supported photos in that folder.");
+      showToast("No supported photos in that folder.");
+      return;
+    }
+    // Sorting by the path inside the chosen folder keeps each subfolder's
+    // photos together and in name order.
+    picked.sort((a, b) => naturalCompare(a.webkitRelativePath || a.name, b.webkitRelativePath || b.name));
+    const groupCounts = await maybeSplitByFolder(folderGroupsFromPaths(picked));
+    ingestFiles(picked, { groupCounts });
+  });
   els.fileInput.addEventListener("change", (e) => {
     if (e.target.files?.length) ingestFiles(e.target.files);
     e.target.value = ""; // allow re-selecting the same files
@@ -1209,6 +1235,10 @@ function attachEventListeners() {
   els.btnUp.addEventListener("click", () => shiftSelection(-1));
   els.btnDown.addEventListener("click", () => shiftSelection(+1));
   els.btnRemove.addEventListener("click", () => removeSelected());
+  els.btnBreak.addEventListener("click", () => {
+    const i = selectedIndex();
+    if (i > 0) toggleBreakBefore(i);
+  });
   els.btnClear.addEventListener("click", clearAll);
 
   // Toolbar
@@ -1243,7 +1273,18 @@ function attachEventListeners() {
     }));
   window.addEventListener("drop", (e) => {
     e.preventDefault();
-    if (e.dataTransfer?.files?.length) ingestFiles(e.dataTransfer.files);
+    const dt = e.dataTransfer;
+    if (!dt) return;
+    // The item list is emptied as soon as this handler returns, so take the
+    // entries now and walk them afterwards.
+    const entries = [];
+    for (const item of Array.from(dt.items || [])) {
+      if (item.kind !== "file") continue;
+      const entry = item.webkitGetAsEntry?.();
+      if (entry) entries.push(entry);
+    }
+    if (entries.some((en) => en.isDirectory)) ingestDroppedEntries(entries);
+    else if (dt.files?.length) ingestFiles(dt.files);
   });
 
   window.addEventListener("keydown", onKeyDown);
@@ -1360,11 +1401,162 @@ function renderExportSummary(pages = currentPages()) {
 
 // ─── File ingestion ───────────────────────────────────────────────────────
 
-async function ingestFiles(fileList) {
-  const files = Array.from(fileList).filter((f) => {
-    const ext = (f.name.split(".").pop() || "").toLowerCase();
-    return SUPPORTED_EXT.has(ext) || f.type.startsWith("image/");
+// Stop a runaway drop (a huge tree, or a loop of linked folders) from
+// filling memory. Anything past these limits is left out and reported.
+const MAX_SCAN_FILES = 2000;
+const MAX_SCAN_DEPTH = 12;
+// Above this, warn that a batch this big will be slow.
+const BIG_BATCH_WARNING = 300;
+
+// Housekeeping files that sit alongside photos and are never wanted.
+const SKIP_NAMES = new Set(["thumbs.db", "desktop.ini", "__macosx", ".ds_store"]);
+
+// "photo_2" before "photo_10", and case-insensitive, like a file manager.
+const _collator = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
+const naturalCompare = (a, b) => _collator.compare(a, b);
+
+function shouldSkipName(name) {
+  const n = String(name || "").toLowerCase();
+  return !n || n.startsWith(".") || SKIP_NAMES.has(n);
+}
+
+function isSupportedImageFile(file) {
+  if (shouldSkipName(file.name)) return false;
+  const ext = (file.name.split(".").pop() || "").toLowerCase();
+  return SUPPORTED_EXT.has(ext) || (file.type || "").startsWith("image/");
+}
+
+function readEntriesChunk(reader) {
+  return new Promise((resolve, reject) => reader.readEntries(resolve, reject));
+}
+
+/** readEntries hands back at most 100 entries a time, so keep asking. */
+async function readAllDirectoryEntries(reader) {
+  const all = [];
+  for (;;) {
+    const chunk = await readEntriesChunk(reader);
+    if (!chunk.length) return all;
+    all.push(...chunk);
+  }
+}
+
+function entryToFile(entry) {
+  return new Promise((resolve, reject) => entry.file(resolve, reject));
+}
+
+/**
+ * Walk one dropped entry, collecting supported images into `out`.
+ * Within a folder: its own photos first (sorted by name), then each
+ * subfolder in turn, so photos from one folder stay together.
+ */
+async function walkEntry(entry, out, depth, scan) {
+  if (out.length >= MAX_SCAN_FILES || shouldSkipName(entry.name)) return;
+
+  if (entry.isFile) {
+    try {
+      const file = await entryToFile(entry);
+      if (isSupportedImageFile(file)) out.push(file);
+    } catch (e) {
+      scan.unreadable++;
+    }
+    return;
+  }
+  if (!entry.isDirectory) return;
+  if (depth >= MAX_SCAN_DEPTH) { scan.tooDeep++; return; }
+
+  let entries;
+  try {
+    entries = await readAllDirectoryEntries(entry.createReader());
+  } catch (e) {
+    scan.unreadable++;
+    return;
+  }
+  scan.folders++;
+  const files = entries.filter((e) => e.isFile).sort((a, b) => naturalCompare(a.name, b.name));
+  const dirs = entries.filter((e) => e.isDirectory).sort((a, b) => naturalCompare(a.name, b.name));
+  for (const f of files) await walkEntry(f, out, depth + 1, scan);
+  for (const d of dirs) await walkEntry(d, out, depth + 1, scan);
+}
+
+/** Gather every supported photo from a drop that contained folders. */
+async function collectFilesFromEntries(entries) {
+  const out = [];
+  const scan = { folders: 0, unreadable: 0, tooDeep: 0 };
+  const groups = [];
+  const loose = entries.filter((e) => e.isFile).sort((a, b) => naturalCompare(a.name, b.name));
+  const dirs = entries.filter((e) => e.isDirectory).sort((a, b) => naturalCompare(a.name, b.name));
+
+  for (const f of loose) await walkEntry(f, out, 0, scan);
+  if (out.length) groups.push({ name: "", count: out.length });
+
+  for (const d of dirs) {
+    const before = out.length;
+    await walkEntry(d, out, 0, scan);
+    if (out.length > before) groups.push({ name: d.name, count: out.length - before });
+  }
+  return { files: out, scan, groups };
+}
+
+/**
+ * Offer a page break between folders when a batch spans more than one.
+ * Returns the photo counts to split on, or null to run them together.
+ */
+async function maybeSplitByFolder(groups) {
+  const real = groups.filter((g) => g.count > 0);
+  if (real.length < 2) return null;
+  const ok = await confirmDialog({
+    title: "Start a new page for each folder?",
+    message: `These photos come from ${real.length} folders. Each folder can begin on its own page, or they can all run on together.`,
+    okLabel: "New page per folder",
+    cancelLabel: "Run on together",
   });
+  return ok ? real.map((g) => g.count) : null;
+}
+
+/** Group already-sorted picked files by the subfolder they sit in. */
+function folderGroupsFromPaths(files) {
+  const groups = [];
+  let key = null;
+  for (const f of files) {
+    const parts = (f.webkitRelativePath || "").split("/");
+    const k = parts.length > 2 ? parts[1] : "";
+    if (k !== key || !groups.length) {
+      groups.push({ name: k, count: 0 });
+      key = k;
+    }
+    groups[groups.length - 1].count++;
+  }
+  return groups;
+}
+
+async function ingestDroppedEntries(entries) {
+  setStatus("Looking through folders…");
+  const { files, scan, groups } = await collectFilesFromEntries(entries);
+  scan.groups = groups;
+
+  const notes = [];
+  if (files.length >= MAX_SCAN_FILES) notes.push(`stopped at ${MAX_SCAN_FILES} photos`);
+  if (scan.tooDeep) notes.push("some folders were nested too deeply");
+  if (scan.unreadable) notes.push(`${plural(scan.unreadable, "item")} couldn't be read`);
+
+  if (!files.length) {
+    const msg = scan.folders
+      ? "No supported photos in those folders."
+      : "No supported image files in that drop.";
+    setStatus(msg);
+    showToast(msg);
+    return;
+  }
+  if (notes.length) showToast(`Added ${plural(files.length, "photo")} — ${notes.join("; ")}.`, 6000);
+  const groupCounts = await maybeSplitByFolder(scan.groups || []);
+  await ingestFiles(files, { groupCounts });
+}
+
+async function ingestFiles(fileList, opts = {}) {
+  const files = Array.from(fileList).filter(isSupportedImageFile);
+  if (files.length > BIG_BATCH_WARNING) {
+    showToast(`Adding ${plural(files.length, "photo")} — this may take a while.`, 6000);
+  }
   if (!files.length) {
     setStatus("No supported image files in that drop.");
     showToast("No supported image files in that drop.");
@@ -1381,7 +1573,19 @@ async function ingestFiles(fileList) {
     cropZoom: 1,
     exportCache: null,
   }));
+  const base = state.images.length;
   state.images.push(...placeholders);
+
+  // A page break at each folder join, if the user asked for that.
+  if (opts.groupCounts && opts.groupCounts.length > 1) {
+    let at = base;
+    for (let g = 0; g < opts.groupCounts.length - 1; g++) {
+      at += opts.groupCounts[g];
+      state.breaks.push(at);
+    }
+    tidyBreaks();
+  }
+
   if (!state.selectedId && state.images.length) {
     const first = state.images.find((i) => i.loading) || state.images[0];
     state.selectedId = first.id;
@@ -1591,7 +1795,9 @@ function selectedIndex() {
 
 function pageIndexOfImageId(id) {
   const i = state.images.findIndex((im) => im.id === id);
-  return i < 0 ? state.selectedPage : Layout.pageIndexOfImage(i, state.settings.rows, state.settings.cols);
+  return i < 0
+    ? state.selectedPage
+    : Layout.pageIndexOfImage(i, state.settings.rows, state.settings.cols, state.breaks);
 }
 
 function selectImageById(id, { scroll = false } = {}) {
@@ -1625,6 +1831,7 @@ function removeSelected() {
   if (i < 0) return;
   const [removed] = state.images.splice(i, 1);
   if (removed?.previewUrl) URL.revokeObjectURL(removed.previewUrl);
+  shiftBreaksForRemoval(i);
   state.selectedId = state.images[i]?.id || state.images[i - 1]?.id || null;
   if (state.selectedId) state.selectedPage = pageIndexOfImageId(state.selectedId);
   render();
@@ -1643,6 +1850,7 @@ async function clearAll() {
     if (im.previewUrl) URL.revokeObjectURL(im.previewUrl);
   }
   state.images = [];
+  state.breaks = [];
   state.selectedId = null;
   state.selectedPage = 0;
   state.pageOrientation = {};
@@ -1672,7 +1880,7 @@ function onKeyDown(e) {
     }
     const idx = selectedIndex();
     const cur = idx < 0 ? 0 : idx;
-    const page = currentPages()[Layout.pageIndexOfImage(cur, state.settings.rows, state.settings.cols)];
+    const page = currentPages()[Layout.pageIndexOfImage(cur, state.settings.rows, state.settings.cols, state.breaks)];
     const cols = page ? page.cols : state.settings.cols;
     let next = cur;
     if (idx >= 0) {
@@ -1762,12 +1970,46 @@ function syncOrientationControls(pageCount) {
   }
 }
 
+// ─── Page breaks ──────────────────────────────────────────────────────────
+
+/** Drop breaks that no longer sit between two photos, and sort them. */
+function tidyBreaks() {
+  state.breaks = Layout.normaliseBreaks(state.breaks, state.images.length);
+}
+
+function hasBreakBefore(index) {
+  return state.breaks.includes(index);
+}
+
+/** A break before image `index` starts a new page there. */
+function toggleBreakBefore(index) {
+  if (index <= 0 || index >= state.images.length) return;
+  state.breaks = hasBreakBefore(index)
+    ? state.breaks.filter((b) => b !== index)
+    : [...state.breaks, index];
+  tidyBreaks();
+  const im = state.images[index];
+  if (im) {
+    state.selectedId = im.id;
+    state.selectedPage = pageIndexOfImageId(im.id);
+  }
+  render();
+  scrollSelectionIntoView();
+}
+
+/** Keep breaks pointing at the same photos when one is removed. */
+function shiftBreaksForRemoval(index) {
+  state.breaks = state.breaks.map((b) => (b > index ? b - 1 : b));
+  tidyBreaks();
+}
+
 // ─── Page layout ──────────────────────────────────────────────────────────
 
 function currentPages() {
   const s = state.settings;
   return Layout.computePages({
     imageCount: state.images.length,
+    breaks: state.breaks,
     rows: s.rows,
     cols: s.cols,
     cellMm: s.cellSizeCm * 10,
@@ -1829,10 +2071,26 @@ function render() {
   els.borderOptions.classList.toggle("is-off", !state.settings.borderEnabled);
 }
 
+/** The "new page starts here" divider shown between photos in the list. */
+function breakRow(index) {
+  const li = el("li", "break-row");
+  li.dataset.breakAt = String(index);
+  const label = el("span", "break-label", "Page break");
+  const remove = iconButton("i-close", "Remove this page break");
+  remove.classList.add("break-remove");
+  remove.addEventListener("click", (e) => {
+    e.stopPropagation();
+    toggleBreakBefore(index);
+  });
+  li.append(label, remove);
+  return li;
+}
+
 function renderFileList() {
   const list = els.fileList;
   list.replaceChildren();
   state.images.forEach((img, i) => {
+    if (hasBreakBefore(i)) list.appendChild(breakRow(i));
     const li = el("li");
     li.dataset.id = img.id;
     if (img.id === state.selectedId) li.classList.add("sel");
@@ -1875,6 +2133,11 @@ function renderContextBar() {
   els.btnDown.disabled = cantMoveDown;
   els.btnRemove.disabled = !im;
   els.btnClear.disabled = state.images.length === 0;
+  const canBreak = idx > 0;
+  els.btnBreak.disabled = !canBreak;
+  els.btnBreak.lastChild.textContent = canBreak && hasBreakBefore(idx)
+    ? "Remove page break"
+    : "Start new page here";
 }
 
 let _lastScale = PX_PER_MM;

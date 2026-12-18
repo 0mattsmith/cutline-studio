@@ -26,7 +26,7 @@ for (const Proto of [Element.prototype, Document.prototype, DocumentFragment.pro
 const Layout = window.CutlineStudioLayout;
 const Borders = window.CutlineStudioBorders;
 
-const APP_VERSION = "1.1.1";
+const APP_VERSION = "1.1.2";
 const REPO_VERSION_URL = "https://0mattsmith.github.io/cutline-studio/version.json";
 
 // ─── Constants ────────────────────────────────────────────────────────────

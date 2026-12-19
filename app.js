@@ -26,7 +26,7 @@ for (const Proto of [Element.prototype, Document.prototype, DocumentFragment.pro
 const Layout = window.CutlineStudioLayout;
 const Borders = window.CutlineStudioBorders;
 
-const APP_VERSION = "1.1.3";
+const APP_VERSION = "1.1.4";
 const REPO_VERSION_URL = "https://0mattsmith.github.io/cutline-studio/version.json";
 
 // ─── Constants ────────────────────────────────────────────────────────────
@@ -181,6 +181,7 @@ const els = {
   btnAdd:        $("btnAdd"),
   btnAddFolder:  $("btnAddFolder"),
   btnBreak:      $("btnBreak"),
+  dropHint:      $("dropHint"),
   folderInput:   $("folderInput"),
   btnUp:         $("btnUp"),
   btnDown:       $("btnDown"),
@@ -346,6 +347,7 @@ document.addEventListener("DOMContentLoaded", () => {
   initInstallable();
   initUpdater();
   initContextMenu();
+  applyFolderSupport();
   initAndroidBackHandler();
   setActivePanel(state.activePanel, true);
   render();
@@ -645,6 +647,36 @@ function initInstallable() {
     els.iosInstallTip.hidden = true;
     try { localStorage.setItem("photogrid:iosTipDismissed", "1"); } catch (_) {}
   });
+}
+
+/**
+ * Whether this browser can actually pick a folder.
+ *
+ * No mobile browser can: Android and iOS have no folder chooser, and the
+ * webkitdirectory property is present even there, so asking the DOM proves
+ * nothing. Treat anything phone- or tablet-shaped as unable, rather than
+ * leaving a button that opens a picker you can't choose a folder in.
+ */
+function canPickFolders() {
+  if (isAndroidApk) return false;
+  const ua = navigator.userAgent || "";
+  const iPadOS = navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1;
+  if (/Android|iPhone|iPad|iPod/i.test(ua) || iPadOS) return false;
+  return "webkitdirectory" in HTMLInputElement.prototype;
+}
+
+/** Folder drops need the entries API, which mobile browsers also lack. */
+function canDropFolders() {
+  return canPickFolders() && typeof DataTransferItem !== "undefined" &&
+    typeof DataTransferItem.prototype.webkitGetAsEntry === "function";
+}
+
+function applyFolderSupport() {
+  const folders = canDropFolders();
+  els.btnAddFolder.hidden = !canPickFolders();
+  els.dropHint.innerHTML = folders
+    ? 'Or drop photos <em>or whole folders</em> anywhere in the window. JPG, PNG, HEIC, WebP and AVIF.'
+    : "JPG, PNG, HEIC, WebP and AVIF.";
 }
 
 function isIosSafari() {
